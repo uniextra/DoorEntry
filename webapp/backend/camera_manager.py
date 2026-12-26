@@ -6,6 +6,7 @@ transmitirlos en vivo al navegador web vía multipart/x-mixed-replace (MJPEG) co
 """
 
 import io
+import os
 import time
 import random
 import asyncio
@@ -27,8 +28,6 @@ class CameraManager:
     def __init__(self, local_ip: Optional[str] = None, default_gw: Optional[str] = None):
         self.local_ip = local_ip or os.environ.get("LOCAL_IP", "127.0.0.1")
         self.default_gw = default_gw or DEFAULT_GATEWAY_ID
-        self.local_ip = local_ip
-        self.default_gw = default_gw
         self.is_active = False
         self.camera_index = 0
         self.camera_address = DEFAULT_CAMERA_ADDR

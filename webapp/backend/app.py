@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -24,6 +24,7 @@ from cryptography.x509.oid import NameOID
 from eliot_client import EliotClient, CLIENT_ID, REDIRECT_URI, SCOPES
 from sip_manager import SipManager
 from camera_manager import CameraManager
+from mqtt_bridge import MqttBridge
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("doorentry_app")
@@ -61,6 +62,66 @@ DEFAULT_SIP_PASS = os.environ.get("SIP_PASSWORD", "")
 eliot = EliotClient()
 sip = SipManager(data_dir=DATA_DIR)
 camera_mgr = CameraManager()
+mqtt_bridge = MqttBridge(device_id=DEFAULT_GATEWAY_ID or "classe100x")
+
+
+def _ingest_frame_with_mqtt(jpeg_bytes: bytes):
+    """Ingesta el fotograma en CameraManager (MJPEG web) y lo reenvía a MQTT (HA)."""
+    camera_mgr.ingest_frame(jpeg_bytes)
+    mqtt_bridge.publish_camera_frame(camera_mgr.camera_index, jpeg_bytes)
+
+
+def _on_incoming_call_mqtt(ctx: Dict[str, Any]):
+    mqtt_bridge.publish_call_state("ringing")
+
+
+async def _handle_mqtt_command(action: str, payload: str):
+    """Despacha comandos provenientes de Home Assistant vía MQTT."""
+    gw_id = DEFAULT_GATEWAY_ID
+    try:
+        if action == "unlock_door":
+            frames = sip.build_openwebnet_lock_command("20")
+            frames.append(sip.build_jsonrpc_lock_command("20"))
+            await sip.send_command(frames, gateway_id=gw_id)
+        elif action == "unlock_door_secondary":
+            frames = sip.build_openwebnet_lock_command("21")
+            frames.append(sip.build_jsonrpc_lock_command("21"))
+            await sip.send_command(frames, gateway_id=gw_id)
+        elif action == "stair_light":
+            frames = sip.build_openwebnet_light_command("114")
+            frames.append(sip.build_jsonrpc_light_command("114"))
+            await sip.send_command(frames, gateway_id=gw_id)
+        elif action == "ringer_mute":
+            muted = payload.upper() in ("ON", "TRUE", "1")
+            await sip.set_ringer_mute(muted=muted, gateway_id=gw_id)
+            mqtt_bridge.publish_ringer_muted(sip.ringer_muted)
+        elif action == "answer_call":
+            await call_answer()
+            mqtt_bridge.publish_call_state(sip.call_state)
+            mqtt_bridge.publish_active_camera("PE0" if camera_mgr.camera_index == 0 else "PE1")
+        elif action == "hangup_call":
+            await call_hangup()
+            mqtt_bridge.publish_call_state("standby")
+            mqtt_bridge.publish_active_camera("Standby")
+        elif action == "view_pe0":
+            await activate_camera(CameraActionRequest(gateway_id=gw_id, camera_index=0, address=DEFAULT_ENTRANCE_PANEL_GUID))
+            mqtt_bridge.publish_active_camera("PE0" if camera_mgr.is_active else "Standby")
+        elif action == "view_pe1":
+            await activate_camera(CameraActionRequest(gateway_id=gw_id, camera_index=1, address=DEFAULT_SECONDARY_PANEL_GUID))
+            mqtt_bridge.publish_active_camera("PE1" if camera_mgr.is_active else "Standby")
+        elif action == "active_camera":
+            choice = payload.strip().upper()
+            if choice == "STANDBY":
+                await deactivate_camera(CameraActionRequest(gateway_id=gw_id))
+                mqtt_bridge.publish_active_camera("Standby")
+            elif choice == "PE1":
+                await activate_camera(CameraActionRequest(gateway_id=gw_id, camera_index=1, address=DEFAULT_SECONDARY_PANEL_GUID))
+                mqtt_bridge.publish_active_camera("PE1" if camera_mgr.is_active else "Standby")
+            elif choice == "PE0":
+                await activate_camera(CameraActionRequest(gateway_id=gw_id, camera_index=0, address=DEFAULT_ENTRANCE_PANEL_GUID))
+                mqtt_bridge.publish_active_camera("PE0" if camera_mgr.is_active else "Standby")
+    except Exception as e:
+        logger.error(f"Error ejecutando comando MQTT '{action}': {e}")
 
 # Intentar restaurar sesión persistente al arrancar
 if SESSION_FILE.exists():
@@ -129,12 +190,16 @@ def get_certificate_info(cert_path: Optional[Path] = None) -> Dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: iniciar demonio SIP de escucha pasiva para detección de timbre
+    # Startup: iniciar demonio SIP de escucha pasiva y puente MQTT (si está configurado)
     logger.info("Iniciando demonio SIP de escucha pasiva en segundo plano...")
+    sip.on_incoming_call = _on_incoming_call_mqtt
     sip.start_listener_daemon()
+    loop = asyncio.get_running_loop()
+    mqtt_bridge.start(loop=loop, command_handler=_handle_mqtt_command)
     yield
-    # Shutdown: parar demonio y liberar canales
-    logger.info("Deteniendo demonio SIP y liberando recursos del videoportero...")
+    # Shutdown: parar MQTT, demonio SIP y liberar canales
+    logger.info("Deteniendo MQTT, demonio SIP y liberando recursos del videoportero...")
+    mqtt_bridge.stop()
     sip.stop_listener_daemon()
     await sip.stop_video_session()
     camera_mgr.deactivate()
@@ -185,6 +250,10 @@ class CameraActionRequest(BaseModel):
     camera_index: Optional[int] = None
     address: Optional[str] = None
     direction: str = "next"
+
+class RingerMuteRequest(BaseModel):
+    muted: Optional[bool] = None
+    gateway_id: Optional[str] = None
 
 # Health check
 @app.get("/health")
@@ -473,7 +542,7 @@ async def call_status():
 async def call_answer():
     """Atiende la llamada entrante del timbre y arranca el visor de vídeo."""
     is_sim = getattr(sip, "call_context", {}).get("is_simulated", False)
-    res = sip.answer_incoming_call(on_frame=camera_mgr.ingest_frame)
+    res = sip.answer_incoming_call(on_frame=_ingest_frame_with_mqtt)
     if not res.get("success"):
         return res
 
@@ -492,7 +561,7 @@ async def call_answer():
             video_res = await sip.start_video_session(
                 gateway_id=DEFAULT_GATEWAY_ID,
                 camera_address=DEFAULT_ENTRANCE_PANEL_GUID,
-                on_frame=camera_mgr.ingest_frame
+                on_frame=_ingest_frame_with_mqtt
             )
             if video_res.get("success"):
                 logger.info("Vídeo de PE0 activo para la llamada atendida.")
@@ -608,6 +677,70 @@ async def custom_command(req: CustomCommandRequest):
         "details": res
     }
 
+# Control de Silencio del Timbre Físico (OpenWebNet *#8**#33*0/1##)
+@app.get("/api/ringer/status")
+async def ringer_status():
+    """Devuelve el estado actual de silencio del timbre físico."""
+    return {"muted": sip.ringer_muted}
+
+@app.post("/api/ringer/mute")
+async def ringer_mute(req: Optional[RingerMuteRequest] = None):
+    """Alterna o establece el silencio del timbre físico vía SIP MESSAGE OpenWebNet."""
+    target_muted = (not sip.ringer_muted) if (req is None or req.muted is None) else bool(req.muted)
+    gw_id = req.gateway_id if (req and req.gateway_id and is_valid_uuid(req.gateway_id)) else DEFAULT_GATEWAY_ID
+    res = await sip.set_ringer_mute(muted=target_muted, gateway_id=gw_id)
+    mqtt_bridge.publish_ringer_muted(res.get("muted", sip.ringer_muted))
+    return {
+        "success": res.get("success", False),
+        "muted": res.get("muted", sip.ringer_muted),
+        "frames": res.get("frames", []),
+        "message": f"Timbre {'silenciado' if target_muted else 'activado'}",
+        "details": res.get("details"),
+    }
+
+# WebSocket de Audio Bidireccional (PCM16 LE 8 kHz mono <-> AudioBridge SRTP G.711)
+@app.websocket("/ws/audio")
+async def ws_audio(websocket: WebSocket):
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    rx_queue = sip.audio_bridge.subscribe(loop)
+
+    async def _sender():
+        try:
+            while True:
+                pcm_bytes = await rx_queue.get()
+                await websocket.send_bytes(pcm_bytes)
+        except Exception:
+            pass
+
+    sender_task = asyncio.create_task(_sender())
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            if "bytes" in message and message["bytes"]:
+                sip.audio_bridge.push_mic_pcm16(message["bytes"])
+            elif "text" in message and message["text"]:
+                try:
+                    data = json.loads(message["text"])
+                    if data.get("type") == "ptt":
+                        active = bool(data.get("active", False))
+                        sip.audio_bridge.ptt_active = active
+                        if not active:
+                            sip.audio_bridge.clear_mic_buffer()
+                except Exception:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.debug(f"WebSocket audio cerrado: {e}")
+    finally:
+        sip.audio_bridge.ptt_active = False
+        sip.audio_bridge.clear_mic_buffer()
+        sip.audio_bridge.unsubscribe(rx_queue)
+        sender_task.cancel()
+
 def is_valid_uuid(val: Any) -> bool:
     if not val:
         return False
@@ -622,6 +755,8 @@ def handle_sip_session_ended():
     """Libera el canal del edificio de inmediato cuando el Classe 100X envía BYE o finaliza."""
     logger.info("Sesión SIP finalizada por el videoportero (BYE o timeout). Canal del edificio libre -> Standby.")
     camera_mgr.deactivate()
+    mqtt_bridge.publish_call_state("standby")
+    mqtt_bridge.publish_active_camera("Standby")
 
 sip.on_session_ended = handle_sip_session_ended
 sip.on_call_ended = handle_sip_session_ended
@@ -725,11 +860,12 @@ async def activate_camera(req: Optional[CameraActionRequest] = None):
     res = await sip.start_video_session(
         gateway_id=gw_id,
         camera_address=cam_addr,
-        on_frame=camera_mgr.ingest_frame
+        on_frame=_ingest_frame_with_mqtt
     )
     success = res.get("success", False)
     if success:
         camera_mgr.activate(gateway_id=gw_id, camera_index=cam_idx, camera_address=cam_addr)
+        mqtt_bridge.publish_active_camera("PE0" if cam_idx == 0 else "PE1")
         return {
             "success": True,
             "message": f"{cam_name} encendida con éxito",
@@ -874,8 +1010,14 @@ async def camera_status():
         "gateway_id": camera_mgr.gateway_id,
         "activated_at": camera_mgr.activated_at,
         "frame_counter": camera_mgr.frame_counter,
-        "video_receiver": stats
+        "video_receiver": stats,
+        "audio_bridge": sip.audio_bridge.get_stats()
     }
+
+@app.get("/api/mqtt/status")
+async def mqtt_status():
+    """Estado del puente MQTT / Home Assistant Auto-Discovery."""
+    return mqtt_bridge.get_status()
 
 @app.get("/api/status")
 async def status():
@@ -898,6 +1040,8 @@ async def status():
         "call_state": call_stat["call_state"],
         "remaining_seconds": call_stat["remaining_seconds"],
         "caller": call_stat["caller"],
+        "ringer_muted": sip.ringer_muted,
+        "mqtt": mqtt_bridge.get_status(),
         "certificate": {
             "exists": cert_info["exists"],
             "valid": cert_info["valid"],

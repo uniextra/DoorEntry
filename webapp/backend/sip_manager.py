@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Callable
 
 from video_receiver import VideoReceiver, DEFAULT_RTP_PORT, DEFAULT_AUDIO_RTP_PORT
+from audio_bridge import AudioBridge
 
 logger = logging.getLogger("sip_manager")
 
@@ -32,6 +33,7 @@ DEFAULT_SIP_USER = os.environ.get("SIP_USER", "")
 DEFAULT_SIP_DOMAIN = os.environ.get("SIP_DOMAIN", "")
 DEFAULT_SIP_PASSWORD = os.environ.get("SIP_PASSWORD", "")
 DEFAULT_LOCAL_IP = os.environ.get("LOCAL_IP", "")
+DEFAULT_GATEWAY_ID = os.environ.get("GATEWAY_ID", "")
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).parent.parent / "data"))
 
@@ -87,10 +89,16 @@ class SipManager:
         self.reinvite_response: Optional[str] = None
         self.pending_reinvite_cseq: Optional[int] = None
 
-        # Demonio RTP Audio Keepalive (mantiene activos el Media Relay y el videoportero)
+        # Puente de audio bidireccional SRTP G.711 (reemplaza al dummy keepalive plano)
+        self.audio_bridge = AudioBridge(local_port=DEFAULT_AUDIO_RTP_PORT)
         self.audio_keepalive_thread: Optional[threading.Thread] = None
         self.audio_keepalive_stop_event = threading.Event()
         self.audio_keepalive_sock: Optional[socket.socket] = None
+
+        # Estado de silencio del timbre físico (OpenWebNet *#8**#33*0/1##)
+        self.ringer_muted: bool = False
+        self._pending_re_register: bool = False
+        self._re_register_ctx: Dict[str, Any] = {}
 
     @property
     def is_video_active(self) -> bool:
@@ -234,6 +242,93 @@ class SipManager:
             header += f', opaque="{opaque}"'
         return header
 
+    @staticmethod
+    def _sip_status_code(msg: str) -> int:
+        """Extrae el código de estado numérico de la primera línea SIP/2.0."""
+        m = re.match(r'^SIP/2\.0\s+(\d{3})\b', msg.lstrip("\r\n "))
+        return int(m.group(1)) if m else 0
+
+    @staticmethod
+    def _extract_content_length(hdr_part: str) -> int:
+        """Extrae Content-Length soportando cabecera estándar y forma compacta 'l:' (RFC 3261)."""
+        cl_m = re.search(r'(?:^|\r\n)\s*(?:content-length|l)\s*:\s*(\d+)', hdr_part, re.IGNORECASE)
+        return int(cl_m.group(1)) if cl_m else 0
+
+    def _read_sip_message(self, ss: ssl.SSLSocket, timeout: float = 5.0) -> str:
+        """
+        Lee un mensaje SIP completo respetando Content-Length / l: (RFC 3261)
+        y descartando keepalives CRLF (RFC 5626).
+        """
+        buf = b""
+        deadline = time.time() + timeout
+        ss.settimeout(min(timeout, 2.0))
+        while time.time() < deadline:
+            # Quitar keepalives CRLF líderes
+            buf = buf.lstrip(b"\r\n ")
+            sep = buf.find(b"\r\n\r\n")
+            if sep != -1:
+                hdr_bytes = buf[:sep]
+                hdr_str = hdr_bytes.decode("utf-8", errors="ignore")
+                content_len = self._extract_content_length(hdr_str)
+                total_len = sep + 4 + content_len
+                if len(buf) >= total_len:
+                    return buf[:total_len].decode("utf-8", errors="ignore")
+            try:
+                chunk = ss.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        return buf.lstrip(b"\r\n ").decode("utf-8", errors="ignore")
+
+    @staticmethod
+    def _parse_sdp_media(sdp: str) -> Dict[str, Any]:
+        """Parsea IP, puertos y claves SDES separadas para audio y vídeo."""
+        result: Dict[str, Any] = {
+            "remote_ip": None,
+            "remote_video_port": None,
+            "remote_audio_port": None,
+            "remote_video_crypto": None,
+            "remote_audio_crypto": None,
+        }
+        current_media = None
+        for line in sdp.splitlines():
+            line_s = line.strip()
+            low = line_s.lower()
+            if low.startswith("c=in ip4 "):
+                ip_val = line_s.split()[-1]
+                if not result["remote_ip"] or current_media == "video":
+                    result["remote_ip"] = ip_val
+            elif low.startswith("m=video "):
+                current_media = "video"
+                parts = line_s.split()
+                if len(parts) > 1 and parts[1].isdigit():
+                    result["remote_video_port"] = int(parts[1])
+            elif low.startswith("m=audio "):
+                current_media = "audio"
+                parts = line_s.split()
+                if len(parts) > 1 and parts[1].isdigit():
+                    result["remote_audio_port"] = int(parts[1])
+            elif low.startswith("a=crypto:"):
+                cr_m = re.search(r'inline:([A-Za-z0-9+/=]+)', line_s)
+                if cr_m:
+                    if current_media == "video":
+                        result["remote_video_crypto"] = cr_m.group(1)
+                    elif current_media == "audio":
+                        result["remote_audio_crypto"] = cr_m.group(1)
+        if not result["remote_video_crypto"]:
+            cr_all = re.findall(r'a=crypto:\d+\s+\S+\s+inline:([A-Za-z0-9+/=]+)', sdp)
+            if cr_all:
+                result["remote_video_crypto"] = cr_all[-1]
+        if not result["remote_audio_crypto"]:
+            cr_all = re.findall(r'a=crypto:\d+\s+\S+\s+inline:([A-Za-z0-9+/=]+)', sdp)
+            if cr_all:
+                result["remote_audio_crypto"] = cr_all[0]
+        return result
+
     def _register_sync(self, ss: ssl.SSLSocket, user: str, domain: str, local_ip: str) -> bool:
         """
         Envía REGISTER sip:{domain} para mantener presencia en el proxy Flexisip.
@@ -257,20 +352,20 @@ class SipManager:
                 f"CSeq: {cseq} REGISTER\r\n"
                 f'Contact: <sip:{user}@{local_ip}:5061;transport=tls>;+sip.instance="<{instance_id}>";reg-id=1\r\n'
                 f"Supported: outbound, path\r\n"
-                f"Expires: 600\r\n"
+                f"Expires: 300\r\n"
                 f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
                 f"Content-Length: 0\r\n\r\n"
             )
             ss.sendall(msg.encode('utf-8'))
-            ss.settimeout(4.0)
-            resp = ss.recv(4096).decode('utf-8', errors='ignore')
+            resp = self._read_sip_message(ss, timeout=4.0)
+            status = self._sip_status_code(resp)
 
-            if "200" in resp:
+            if 200 <= status < 300:
                 logger.info("REGISTER SIP confirmado con 200 Registration successful.")
                 return True
 
-            if "401" in resp or "407" in resp:
-                is_401 = "401" in resp
+            if status in (401, 407):
+                is_401 = (status == 401)
                 auth_lines = [l for l in resp.splitlines() if 'authenticate' in l.lower()]
                 if auth_lines:
                     _, _, password = self._get_credentials()
@@ -292,14 +387,13 @@ class SipManager:
                         f'Contact: <sip:{user}@{local_ip}:5061;transport=tls>;+sip.instance="<{instance_id}>";reg-id=1\r\n'
                         f"Supported: outbound, path\r\n"
                         f"{digest_hdr}\r\n"
-                        f"Expires: 600\r\n"
+                        f"Expires: 300\r\n"
                         f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
                         f"Content-Length: 0\r\n\r\n"
                     )
                     ss.sendall(msg2.encode('utf-8'))
-                    ss.settimeout(4.0)
-                    resp2 = ss.recv(4096).decode('utf-8', errors='ignore')
-                    if "200" in resp2:
+                    resp2 = self._read_sip_message(ss, timeout=4.0)
+                    if 200 <= self._sip_status_code(resp2) < 300:
                         logger.info("REGISTER autenticado con Digest MD5 confirmado con 200 Registration successful.")
                         return True
                     else:
@@ -340,31 +434,19 @@ class SipManager:
                 f"CSeq: {cseq_num} MESSAGE\r\n"
                 f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
                 f"Content-Type: text/plain\r\n"
-                f"Content-Length: {len(body)}\r\n\r\n"
+                f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n"
                 f"{body}"
             )
             ss.sendall(req1.encode('utf-8'))
 
-            # Leer respuesta hasta encontrar 407 o 200
-            full_resp = ""
-            start_t = time.time()
-            ss.settimeout(4.0)
-            while time.time() - start_t < 6.0:
-                try:
-                    chunk = ss.recv(4096).decode('utf-8', errors='ignore')
-                    if not chunk:
-                        break
-                    full_resp += chunk
-                    if "200 Ok" in full_resp:
-                        logger.info(f"Comando SIP '{body}' aceptado directamente con 200 Ok.")
-                        return True
-                    if "407" in full_resp:
-                        break
-                except socket.timeout:
-                    break
-
-            if "407" not in full_resp:
-                logger.warning(f"Respuesta inesperada al comando SIP inicial: {full_resp[:120]}")
+            # Leer respuesta SIP completa con framing Content-Length
+            full_resp = self._read_sip_message(ss, timeout=6.0)
+            status1 = self._sip_status_code(full_resp)
+            if 200 <= status1 < 300:
+                logger.info(f"Comando SIP '{body}' aceptado directamente con {status1}.")
+                return True
+            if status1 != 407:
+                logger.warning(f"Respuesta inesperada al comando SIP inicial ({status1}): {full_resp[:120]}")
                 return False
 
             # 2. Extraer desafío Proxy-Authenticate y calcular Digest MD5
@@ -386,28 +468,19 @@ class SipManager:
                 f"{proxy_auth}\r\n"
                 f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
                 f"Content-Type: text/plain\r\n"
-                f"Content-Length: {len(body)}\r\n\r\n"
+                f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n"
                 f"{body}"
             )
             ss.sendall(req2.encode('utf-8'))
 
-            resp2 = ""
-            start_t2 = time.time()
-            ss.settimeout(5.0)
-            while time.time() - start_t2 < 6.0:
-                try:
-                    chunk2 = ss.recv(4096).decode('utf-8', errors='ignore')
-                    if not chunk2:
-                        break
-                    resp2 += chunk2
-                    if "200 Ok" in resp2:
-                        logger.info(f"Comando SIP '{body}' autenticado exitosamente (200 Ok recibido).")
-                        return True
-                except socket.timeout:
-                    break
+            resp2 = self._read_sip_message(ss, timeout=6.0)
+            status2 = self._sip_status_code(resp2)
+            if 200 <= status2 < 300:
+                logger.info(f"Comando SIP '{body}' autenticado exitosamente ({status2} recibido).")
+                return True
 
-            logger.warning(f"Comando SIP '{body}' enviado pero sin confirmación 200 Ok ({resp2[:100]})")
-            return "200" in resp2
+            logger.warning(f"Comando SIP '{body}' sin confirmación 2xx ({status2}): {resp2[:100]}")
+            return False
         except Exception as e:
             logger.error(f"Error transmitiendo comando SIP '{body}': {e}")
             return False
@@ -559,10 +632,11 @@ class SipManager:
         if not ss:
             return {"success": False, "error": "No se pudo conectar TLS al proxy SIP"}
 
-        # Clave SRTP aleatoria de 30 bytes requerida por belle-sip
+        # Clave SRTP aleatoria de 30 bytes requerida por belle-sip (independientes para audio y vídeo)
+        audio_crypto_key = base64.b64encode(os.urandom(30)).decode('ascii')
         crypto_key = base64.b64encode(os.urandom(30)).decode('ascii')
 
-        # SDP idéntico al que Linphone Android / Classe 100X genera para auto-encendido
+        # SDP idéntico al que Linphone Android / Classe 100X genera para auto-encendido + RTCP-FB PLI
         sdp = (
             "v=0\r\n"
             f"o={user} 123456 123456 IN IP4 {local_ip}\r\n"
@@ -573,12 +647,18 @@ class SipManager:
             f"m=audio {DEFAULT_AUDIO_RTP_PORT} RTP/SAVP 8 0\r\n"
             "a=rtpmap:8 PCMA/8000\r\n"
             "a=rtpmap:0 PCMU/8000\r\n"
-            f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{crypto_key}\r\n"
+            f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{audio_crypto_key}\r\n"
+            "a=rtcp-fb:* trr-int 1000\r\n"
+            "a=rtcp-fb:* ccm tmmbr\r\n"
             "a=sendrecv\r\n"
             f"m=video {DEFAULT_RTP_PORT} RTP/SAVP 96\r\n"
             "a=rtpmap:96 H264/90000\r\n"
             "a=fmtp:96 profile-level-id=42801F;packetization-mode=1\r\n"
             f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{crypto_key}\r\n"
+            "a=rtcp-fb:* trr-int 1000\r\n"
+            "a=rtcp-fb:* ccm tmmbr\r\n"
+            "a=rtcp-fb:96 nack pli\r\n"
+            "a=rtcp-fb:96 ccm fir\r\n"
             "a=recvonly\r\n"
         )
 
@@ -604,22 +684,9 @@ class SipManager:
         )
         ss.sendall(inv_msg1.encode('utf-8'))
 
-        # Leer respuesta 407
-        full_resp = ""
-        ss.settimeout(5.0)
-        start_t = time.time()
-        while time.time() - start_t < 6.0:
-            try:
-                chunk = ss.recv(4096).decode('utf-8', errors='ignore')
-                if not chunk:
-                    break
-                full_resp += chunk
-                if "407" in full_resp:
-                    break
-            except socket.timeout:
-                break
-
-        if "407" not in full_resp:
+        # Leer respuesta 407 con framing estricto Content-Length
+        full_resp = self._read_sip_message(ss, timeout=6.0)
+        if self._sip_status_code(full_resp) != 407:
             logger.warning(f"Desafío 407 no recibido para INVITE: {full_resp[:120]}")
             ss.close()
             return {"success": False, "error": "No challenge received"}
@@ -651,7 +718,7 @@ class SipManager:
         ss.sendall(inv_msg2.encode('utf-8'))
         logger.info(f"INVITE autenticado enviado a {target_uri} con DEVADDR:{devaddr}")
 
-        # 4. Esperar confirmación (180 Ringing y luego 200 OK)
+        # 4. Esperar confirmación (100/180/183 provisional y luego 200 OK) con framing RFC 3261
         to_tag = None
         routes = []
         remote_contact = None
@@ -661,79 +728,60 @@ class SipManager:
         remote_port = None
         remote_audio_port = None
         remote_crypto = None
+        remote_audio_crypto = None
 
-        ss.settimeout(2.0)
         start_t2 = time.time()
-
         while time.time() - start_t2 < 15.0:
-            try:
-                chunk = ss.recv(4096).decode('utf-8', errors='ignore')
-                if not chunk:
-                    break
+            remaining = max(1.0, 15.0 - (time.time() - start_t2))
+            sip_msg = self._read_sip_message(ss, timeout=min(remaining, 5.0))
+            if not sip_msg:
+                continue
 
-                if "200 ok" in chunk.lower() or got_200:
-                    got_200 = True
-                    full_200 += chunk
+            status_code = self._sip_status_code(sip_msg)
+            if 100 <= status_code < 200:
+                logger.debug(f"Respuesta provisional INVITE: {status_code}")
+                continue
 
-                    to_m = re.search(r'To:.*tag=([^\r\n;]+)', full_200)
-                    if to_m and not to_tag:
-                        to_tag = to_m.group(1)
+            if 200 <= status_code < 300:
+                got_200 = True
+                full_200 = sip_msg
 
-                    r_routes = [l.split(":", 1)[1].strip() for l in full_200.splitlines() if l.lower().startswith("record-route:")]
-                    if r_routes:
-                        routes = r_routes
+                to_m = re.search(r'To:.*tag=([^\r\n;]+)', full_200, re.IGNORECASE)
+                if to_m and not to_tag:
+                    to_tag = to_m.group(1).strip()
 
-                    contact_m = re.search(r'Contact:\s*<([^>]+)>', full_200, re.IGNORECASE)
-                    if not contact_m:
-                        contact_m = re.search(r'Contact:\s*([^\r\n;]+)', full_200, re.IGNORECASE)
-                    if contact_m:
-                        remote_contact = contact_m.group(1).strip()
-                        logger.info(f"Contact de la llamada 200 OK: {remote_contact}")
+                r_routes = [l.split(":", 1)[1].strip() for l in full_200.splitlines() if l.lower().startswith("record-route:")]
+                if r_routes:
+                    routes = r_routes
 
-                    if "m=video" in full_200 and "a=crypto" in full_200:
-                        c_m = re.search(r'c=IN IP4 ([0-9.]+)', full_200)
-                        m_m = re.search(r'm=video (\d+)', full_200)
-                        m_audio_m = re.search(r'm=audio (\d+)', full_200)
-                        cr_m = re.findall(r'a=crypto:\d+ \S+ inline:([A-Za-z0-9+/=]+)', full_200)
+                contact_m = re.search(r'Contact:\s*<([^>]+)>', full_200, re.IGNORECASE)
+                if not contact_m:
+                    contact_m = re.search(r'Contact:\s*([^\r\n;]+)', full_200, re.IGNORECASE)
+                if contact_m:
+                    remote_contact = contact_m.group(1).strip()
+                    logger.info(f"Contact de la llamada 200 OK: {remote_contact}")
 
-                        if c_m: remote_ip = c_m.group(1)
-                        if m_m: remote_port = int(m_m.group(1))
-                        if m_audio_m: remote_audio_port = int(m_audio_m.group(1))
-                        if cr_m: remote_crypto = cr_m[-1]
+                parsed_sdp = self._parse_sdp_media(full_200)
+                remote_ip = parsed_sdp["remote_ip"]
+                remote_port = parsed_sdp["remote_video_port"]
+                remote_audio_port = parsed_sdp["remote_audio_port"]
+                remote_crypto = parsed_sdp["remote_video_crypto"]
+                remote_audio_crypto = parsed_sdp["remote_audio_crypto"]
 
-                        logger.info(f"200 OK recibido: Media Relay {remote_ip}:{remote_port}, Audio Relay Port {remote_audio_port}")
-                        logger.info(f"200 OK SDP completo:\n{full_200}")
+                logger.info(f"200 OK recibido: Media Relay {remote_ip}:{remote_port}, Audio Relay Port {remote_audio_port}")
 
-                        # Enviar ACK con Route headers invertidos
-                        routes_rev = list(reversed(routes))
-                        route_hdrs = "".join(f"Route: {r}\r\n" for r in routes_rev)
-                        ack_branch = 'z9hG4bK' + uuid.uuid4().hex[:12]
-                        to_hdr = f"<{target_uri}>;tag={to_tag}" if to_tag else f"<{target_uri}>"
-                        ack_req_uri = remote_contact or target_uri
-                        ack_msg = (
-                            f"ACK {ack_req_uri} SIP/2.0\r\n"
-                            f"Via: SIP/2.0/TLS {local_ip}:5061;branch={ack_branch};rport\r\n"
-                            f"Max-Forwards: 70\r\n"
-                            f"{route_hdrs}"
-                            f"From: <sip:{user}@{domain}>;tag={inv_tag}\r\n"
-                            f"To: {to_hdr}\r\n"
-                            f"Call-ID: {inv_call_id}\r\n"
-                            f"CSeq: {cseq_inv + 1} ACK\r\n"
-                            f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
-                            f"Content-Length: 0\r\n\r\n"
-                        )
-                        ss.sendall(ack_msg.encode('utf-8'))
-                        logger.info(f"ACK enviado para 200 OK a {ack_req_uri}. Diálogo SIP establecido.")
-                        break
-
-                elif "486" in chunk or "4xx" in chunk:
-                    to_m = re.search(r'To:.*tag=([^\r\n;]+)', chunk)
-                    to_t = to_m.group(1) if to_m else None
-                    to_hdr = f"<{target_uri}>;tag={to_t}" if to_t else f"<{target_uri}>"
+                if remote_ip and remote_port:
+                    # Enviar ACK con Route headers invertidos
+                    routes_rev = list(reversed(routes))
+                    route_hdrs = "".join(f"Route: {r}\r\n" for r in routes_rev)
+                    ack_branch = 'z9hG4bK' + uuid.uuid4().hex[:12]
+                    to_hdr = f"<{target_uri}>;tag={to_tag}" if to_tag else f"<{target_uri}>"
+                    ack_req_uri = remote_contact or target_uri
                     ack_msg = (
-                        f"ACK {target_uri} SIP/2.0\r\n"
-                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch={inv_branch2};rport\r\n"
+                        f"ACK {ack_req_uri} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch={ack_branch};rport\r\n"
                         f"Max-Forwards: 70\r\n"
+                        f"{route_hdrs}"
                         f"From: <sip:{user}@{domain}>;tag={inv_tag}\r\n"
                         f"To: {to_hdr}\r\n"
                         f"Call-ID: {inv_call_id}\r\n"
@@ -742,29 +790,61 @@ class SipManager:
                         f"Content-Length: 0\r\n\r\n"
                     )
                     ss.sendall(ack_msg.encode('utf-8'))
-                    logger.warning(f"Respuesta de ocupado recibida: {chunk[:100]}")
-                    ss.close()
-                    return {"success": False, "error": "Intercom busy (486)"}
+                    logger.info(f"ACK enviado para 200 OK a {ack_req_uri}. Diálogo SIP establecido.")
+                break
 
-            except socket.timeout:
-                continue
+            elif status_code >= 400:
+                to_m = re.search(r'To:.*tag=([^\r\n;]+)', sip_msg, re.IGNORECASE)
+                to_t = to_m.group(1).strip() if to_m else None
+                to_hdr = f"<{target_uri}>;tag={to_t}" if to_t else f"<{target_uri}>"
+                ack_msg = (
+                    f"ACK {target_uri} SIP/2.0\r\n"
+                    f"Via: SIP/2.0/TLS {local_ip}:5061;branch={inv_branch2};rport\r\n"
+                    f"Max-Forwards: 70\r\n"
+                    f"From: <sip:{user}@{domain}>;tag={inv_tag}\r\n"
+                    f"To: {to_hdr}\r\n"
+                    f"Call-ID: {inv_call_id}\r\n"
+                    f"CSeq: {cseq_inv + 1} ACK\r\n"
+                    f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
+                    f"Content-Length: 0\r\n\r\n"
+                )
+                try:
+                    ss.sendall(ack_msg.encode('utf-8'))
+                except Exception:
+                    pass
+                logger.warning(f"Respuesta SIP de error ({status_code}) recibida: {sip_msg[:100]}")
+                ss.close()
+                if status_code == 486:
+                    return {"success": False, "error": "Intercom busy (486)"}
+                return {"success": False, "error": f"INVITE rejected ({status_code})"}
 
         if not got_200 or not remote_ip or not remote_port:
             logger.warning("No se recibió 200 OK con SDP válido de vídeo.")
             ss.close()
             return {"success": False, "error": "No 200 OK received with video SDP"}
 
-        # 5. Iniciar receptor de vídeo y decodificador FFmpeg
+        # 5. Iniciar receptor de vídeo y decodificador FFmpeg (+ SRTCP RR/PLI con clave local)
         if not self.video_receiver:
             self.video_receiver = VideoReceiver(port=DEFAULT_RTP_PORT, on_frame=on_frame)
         else:
             self.video_receiver.on_frame = on_frame
 
-        self.video_receiver.start(remote_ip=remote_ip, remote_port=remote_port, crypto_key=remote_crypto or crypto_key)
+        self.video_receiver.start(
+            remote_ip=remote_ip,
+            remote_port=remote_port,
+            crypto_key=remote_crypto or crypto_key,
+            local_crypto_key=crypto_key,
+        )
 
-        # 6. Iniciar demonio RTP Audio Keepalive hacia el Media Relay
+        # 6. Iniciar puente de audio bidireccional SRTP (clave local TX + clave remota RX)
         if remote_audio_port and remote_ip:
-            self._start_audio_keepalive(remote_ip, remote_audio_port)
+            self._start_audio_keepalive(
+                remote_ip,
+                remote_audio_port,
+                local_crypto_key=audio_crypto_key,
+                remote_crypto_key=remote_audio_crypto,
+                payload_type=8,
+            )
 
         # 7. Guardar estado de la sesión activa
         self.video_call_id = inv_call_id
@@ -1111,77 +1191,31 @@ class SipManager:
     # DEMONIO RTP AUDIO KEEPALIVE (BTicino / Legrand Media Relay Anti-Timeout)
     # =========================================================================
 
-    def _start_audio_keepalive(self, remote_ip: str, remote_port: int):
+    def _start_audio_keepalive(
+        self,
+        remote_ip: str,
+        remote_port: int,
+        local_crypto_key: Optional[str] = None,
+        remote_crypto_key: Optional[str] = None,
+        payload_type: int = 8,
+    ):
         """
-        Lanza un demonio en segundo plano que envía paquetes RTP de audio (keepalive)
-        hacia (remote_ip, remote_port) cada 5.0 segundos para evitar que el Media Relay
-        o el videoportero Legrand/BTicino corte la llamada o vista en directo por inactividad.
+        Arranca el puente de audio bidireccional SRTP G.711 (20 ms continuo + SRTCP RR 1 s).
+        Mantiene el Media Relay vivo y permite PTT bidireccional desde el navegador.
         """
         self._stop_audio_keepalive()
-
-        self.audio_keepalive_stop_event = threading.Event()
-        self.audio_keepalive_thread = threading.Thread(
-            target=self._audio_keepalive_loop,
-            args=(remote_ip, remote_port, self.audio_keepalive_stop_event),
-            daemon=True,
-            name="rtp_audio_keepalive"
+        self.audio_bridge.start(
+            remote_ip=remote_ip,
+            remote_port=remote_port,
+            local_crypto_key=local_crypto_key,
+            remote_crypto_key=remote_crypto_key,
+            payload_type=payload_type,
         )
-        self.audio_keepalive_thread.start()
-        logger.info(f"RTP Audio Keepalive iniciado hacia {remote_ip}:{remote_port} (intervalo 5s)")
-
-    def _audio_keepalive_loop(self, remote_ip: str, remote_port: int, stop_event: threading.Event):
-        """
-        Envía paquetes RTP de audio dummy cada 5.0 segundos:
-        Cabecera RTP estándar RFC 3550 (12 bytes: V=2, P=0, X=0, CC=0, M=0, PT=8 PCMA)
-        + 1 byte de carga útil (silencio PCMA 0xD5).
-        Mantiene abiertas las tablas NAT y satisface el watchdog de medios del servidor Legrand Eliot.
-        """
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(('0.0.0.0', DEFAULT_AUDIO_RTP_PORT))
-        except Exception:
-            pass  # Si el puerto 7076 está ocupado, usar efímero
-
-        self.audio_keepalive_sock = sock
-        seq = random.randint(1000, 50000)
-        ts = random.randint(10000, 500000)
-        ssrc = random.randint(0x10000000, 0xEFFFFFFF)
-
-        # Ráfaga inicial de hole-punching UDP
-        for _ in range(3):
-            try:
-                header = struct.pack("!BBHII", 0x80, 8, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc & 0xFFFFFFFF)
-                sock.sendto(header + b"\xd5", (remote_ip, remote_port))
-                seq = (seq + 1) & 0xFFFF
-                ts = (ts + 160) & 0xFFFFFFFF
-            except Exception:
-                pass
-            time.sleep(0.05)
-
-        logger.info(f"RTP Audio Keepalive hole-punching inicial enviado a {remote_ip}:{remote_port}")
-
-        while not stop_event.is_set():
-            if stop_event.wait(timeout=5.0):
-                break
-            try:
-                header = struct.pack("!BBHII", 0x80, 8, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc & 0xFFFFFFFF)
-                sock.sendto(header + b"\xd5", (remote_ip, remote_port))
-                seq = (seq + 1) & 0xFFFF
-                ts = (ts + 160) & 0xFFFFFFFF
-                logger.debug(f"RTP Audio Keepalive enviado (seq={seq}) a {remote_ip}:{remote_port}")
-            except Exception as e:
-                logger.debug(f"Aviso en RTP Audio Keepalive: {e}")
-
-        try:
-            sock.close()
-        except Exception:
-            pass
-        self.audio_keepalive_sock = None
-        logger.info("RTP Audio Keepalive detenido limpiamente.")
 
     def _stop_audio_keepalive(self):
-        """Detiene de forma segura el demonio de keepalive de audio RTP."""
+        """Detiene de forma segura el puente de audio bidireccional SRTP."""
+        if hasattr(self, "audio_bridge") and self.audio_bridge:
+            self.audio_bridge.stop()
         if hasattr(self, "audio_keepalive_stop_event") and self.audio_keepalive_stop_event:
             self.audio_keepalive_stop_event.set()
         if hasattr(self, "audio_keepalive_thread") and self.audio_keepalive_thread:
@@ -1278,29 +1312,38 @@ class SipManager:
                             logger.warning(f"Error keepalive en demonio SIP: {ke}")
                             break
 
-                    # Re-registro periódico cada 300s (5 minutos)
-                    if now - last_register > 300.0:
+                    # Re-registro periódico autenticado cada 240s (Expires: 300)
+                    if now - last_register > 240.0:
                         try:
                             branch_reg = 'z9hG4bK' + uuid.uuid4().hex[:12]
-                            cseq_reg = self._next_cseq(1)
+                            call_id_reg = uuid.uuid4().hex
+                            tag_reg = uuid.uuid4().hex[:8]
+                            cseq_reg = self._next_cseq(2)
                             inst_reg = self._get_or_create_instance_id()
+                            self._re_register_ctx = {
+                                "call_id": call_id_reg,
+                                "tag": tag_reg,
+                                "cseq": cseq_reg,
+                                "instance_id": inst_reg,
+                            }
+                            self._pending_re_register = True
                             msg_reg = (
                                 f"REGISTER sip:{domain} SIP/2.0\r\n"
                                 f"Via: SIP/2.0/TLS {local_ip}:5061;branch={branch_reg};rport\r\n"
                                 f"Max-Forwards: 70\r\n"
-                                f"From: <sip:{user}@{domain}>;tag={uuid.uuid4().hex[:8]}\r\n"
+                                f"From: <sip:{user}@{domain}>;tag={tag_reg}\r\n"
                                 f"To: <sip:{user}@{domain}>\r\n"
-                                f"Call-ID: {uuid.uuid4().hex}\r\n"
+                                f"Call-ID: {call_id_reg}\r\n"
                                 f"CSeq: {cseq_reg} REGISTER\r\n"
                                 f'Contact: <sip:{user}@{local_ip}:5061;transport=tls>;+sip.instance="<{inst_reg}>";reg-id=1\r\n'
                                 f"Supported: outbound, path\r\n"
-                                f"Expires: 600\r\n"
+                                f"Expires: 300\r\n"
                                 f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
                                 f"Content-Length: 0\r\n\r\n"
                             )
                             ss.sendall(msg_reg.encode('utf-8'))
                             last_register = now
-                            logger.debug("Refresco periódico REGISTER enviado a Flexisip.")
+                            logger.debug("Refresco periódico REGISTER (Expires: 300) enviado a Flexisip.")
                         except Exception as re_err:
                             logger.warning(f"Error en re-registro periódico SIP: {re_err}")
                             break
@@ -1336,8 +1379,7 @@ class SipManager:
                         hdr_part = parts[0]
                         rest = parts[1]
 
-                        cl_m = re.search(r'content-length:\s*(\d+)', hdr_part, re.IGNORECASE)
-                        content_len = int(cl_m.group(1)) if cl_m else 0
+                        content_len = self._extract_content_length(hdr_part)
 
                         rest_bytes = rest.encode('utf-8')
                         if len(rest_bytes) < content_len:
@@ -1454,6 +1496,7 @@ class SipManager:
                 "remote_port": remote_port,
                 "remote_audio_port": remote_audio_port,
                 "remote_crypto": remote_crypto,
+                "remote_audio_crypto": remote_audio_crypto,
                 "timestamp": time.time(),
                 "caller": from_hdr
             }
@@ -1608,9 +1651,44 @@ class SipManager:
         elif first_line.startswith("ACK"):
             logger.info("ACK recibido de Flexisip. Diálogo SIP de llamada entrante completamente confirmado.")
 
-        # 6. Respuestas 200 OK de Flexisip (ej: confirmación a re-REGISTER periódico)
-        elif "200" in first_line and "register" in msg.lower():
-            logger.info("Refresco REGISTER SIP confirmado con 200 Registration successful.")
+        # 6. Respuestas a re-REGISTER periódico (401/407 Digest challenge y 200 OK)
+        elif first_line.startswith("SIP/2.0 ") and "register" in msg.lower():
+            status_code = self._sip_status_code(msg)
+            if status_code in (401, 407) and self._pending_re_register:
+                auth_lines = [l for l in msg.splitlines() if "authenticate" in l.lower()]
+                if auth_lines:
+                    _, _, password = self._get_credentials()
+                    digest_val = self._calc_digest("REGISTER", f"sip:{domain}", auth_lines[0], user, domain, password)
+                    if status_code == 401 and digest_val.startswith("Proxy-Authorization:"):
+                        digest_hdr = "Authorization:" + digest_val[len("Proxy-Authorization:"):]
+                    else:
+                        digest_hdr = digest_val
+                    ctx = self._re_register_ctx
+                    branch2 = 'z9hG4bK' + uuid.uuid4().hex[:12]
+                    msg2 = (
+                        f"REGISTER sip:{domain} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch={branch2};rport\r\n"
+                        f"Max-Forwards: 70\r\n"
+                        f"From: <sip:{user}@{domain}>;tag={ctx.get('tag', uuid.uuid4().hex[:8])}\r\n"
+                        f"To: <sip:{user}@{domain}>\r\n"
+                        f"Call-ID: {ctx.get('call_id', uuid.uuid4().hex)}\r\n"
+                        f"CSeq: {ctx.get('cseq', 1) + 1} REGISTER\r\n"
+                        f'Contact: <sip:{user}@{local_ip}:5061;transport=tls>;+sip.instance="<{ctx.get("instance_id", instance_id)}>";reg-id=1\r\n'
+                        f"Supported: outbound, path\r\n"
+                        f"{digest_hdr}\r\n"
+                        f"Expires: 300\r\n"
+                        f"User-Agent: LinphoneAndroid/4.5.3 (c100x)\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    )
+                    self._pending_re_register = False
+                    try:
+                        ss.sendall(msg2.encode('utf-8'))
+                        logger.info(f"Re-REGISTER autenticado (respuesta a {status_code}) enviado a Flexisip.")
+                    except Exception as e:
+                        logger.warning(f"Error enviando re-REGISTER autenticado: {e}")
+            elif 200 <= status_code < 300:
+                self._pending_re_register = False
+                logger.info("Refresco REGISTER SIP confirmado con 200 Registration successful.")
 
     def answer_incoming_call(self, on_frame: Optional[Callable[[bytes], None]] = None) -> Dict[str, Any]:
         """
@@ -1630,6 +1708,7 @@ class SipManager:
             user, domain, _ = self._get_credentials()
             local_ip = self._get_local_ip()
             instance_id = self._get_or_create_instance_id()
+            audio_crypto_key = base64.b64encode(os.urandom(30)).decode('ascii')
             crypto_key = base64.b64encode(os.urandom(30)).decode('ascii')
 
             sdp = (
@@ -1641,12 +1720,18 @@ class SipManager:
                 f"m=audio {DEFAULT_AUDIO_RTP_PORT} RTP/SAVP 8 0\r\n"
                 "a=rtpmap:8 PCMA/8000\r\n"
                 "a=rtpmap:0 PCMU/8000\r\n"
-                f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{crypto_key}\r\n"
+                f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{audio_crypto_key}\r\n"
+                "a=rtcp-fb:* trr-int 1000\r\n"
+                "a=rtcp-fb:* ccm tmmbr\r\n"
                 "a=sendrecv\r\n"
                 f"m=video {DEFAULT_RTP_PORT} RTP/SAVP 96\r\n"
                 "a=rtpmap:96 H264/90000\r\n"
                 "a=fmtp:96 profile-level-id=42801F;packetization-mode=1\r\n"
                 f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{crypto_key}\r\n"
+                "a=rtcp-fb:* trr-int 1000\r\n"
+                "a=rtcp-fb:* ccm tmmbr\r\n"
+                "a=rtcp-fb:96 nack pli\r\n"
+                "a=rtcp-fb:96 ccm fir\r\n"
                 "a=recvonly\r\n"
             )
 
@@ -1685,6 +1770,7 @@ class SipManager:
             remote_ip = ctx.get("remote_ip") or os.environ.get("GATEWAY_IP", "127.0.0.1")
             remote_port = ctx.get("remote_port") or DEFAULT_RTP_PORT
             remote_crypto = ctx.get("remote_crypto") or crypto_key
+            remote_audio_crypto = ctx.get("remote_audio_crypto")
 
             if not is_simulated:
                 if not self.video_receiver:
@@ -1692,12 +1778,23 @@ class SipManager:
                 else:
                     self.video_receiver.on_frame = on_frame
 
-                self.video_receiver.start(remote_ip=remote_ip, remote_port=remote_port, crypto_key=remote_crypto)
+                self.video_receiver.start(
+                    remote_ip=remote_ip,
+                    remote_port=remote_port,
+                    crypto_key=remote_crypto,
+                    local_crypto_key=crypto_key,
+                )
 
-                # Iniciar RTP Audio Keepalive para mantener la llamada viva
+                # Iniciar puente de audio bidireccional SRTP (TX clave local, RX clave remota del INVITE)
                 remote_audio_port = ctx.get("remote_audio_port")
                 if remote_audio_port and remote_ip:
-                    self._start_audio_keepalive(remote_ip, remote_audio_port)
+                    self._start_audio_keepalive(
+                        remote_ip,
+                        remote_audio_port,
+                        local_crypto_key=audio_crypto_key,
+                        remote_crypto_key=remote_audio_crypto,
+                        payload_type=8,
+                    )
 
             self.call_state = "connected"
             self.call_start_time = time.time()
@@ -1867,8 +1964,30 @@ class SipManager:
         return [f"*8*19*{address}##", f"*8*20*{address}##"]
 
     def build_openwebnet_light_command(self, address: str = "114") -> list[str]:
-        """Luz de escalera OpenWebNet (*8*21*<addr>##)."""
-        return [f"*8*21*{address}##", f"*8*22*{address}##"]
+        """Luz de escalera OpenWebNet limpia (*8*21*<addr>##, sin *8*22* redundante)."""
+        return [f"*8*21*{address}##"]
+
+    def build_openwebnet_ringer_mute_command(self, muted: bool) -> list[str]:
+        """Silencia (*#8**#33*0##) o activa (*#8**#33*1##) el timbre físico del videoportero."""
+        return ["*#8**#33*0##" if muted else "*#8**#33*1##"]
+
+    def build_openwebnet_ringer_status_command(self) -> list[str]:
+        """Consulta el estado de silencio del timbre físico (*#8**33*0##)."""
+        return ["*#8**33*0##"]
+
+    async def set_ringer_mute(self, muted: bool, gateway_id: str = "") -> Dict[str, Any]:
+        """Envía el comando OpenWebNet para silenciar o reactivar el timbre."""
+        gw_id = gateway_id or self.video_gateway_id or DEFAULT_GATEWAY_ID
+        frames = self.build_openwebnet_ringer_mute_command(muted)
+        res = await self.send_command(frames, gateway_id=gw_id)
+        if res.get("success"):
+            self.ringer_muted = bool(muted)
+        return {
+            "success": bool(res.get("success")),
+            "muted": self.ringer_muted,
+            "frames": frames,
+            "details": res,
+        }
 
     def build_openwebnet_camera_turn_on(self) -> list[str]:
         """Auto-encendido OpenWebNet legado (en Classe 100X se usa SIP INVITE)."""

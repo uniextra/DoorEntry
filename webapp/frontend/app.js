@@ -77,7 +77,7 @@ const i18n = {
     btn_snapshot: "📸 Foto",
     btn_fullscreen_title: "Pantalla completa",
     led_wifi_title: "Estado de conexión Wi-Fi / Pasarela",
-    led_bell_title: "Indicador de timbre / llamada entrante",
+    led_bell_title: "Timbre: clic para silenciar / activar (*#8**#33*0/1##)",
 
     // Hotspots
     tip_dot1: "Punto 1: Alternar Cámara (PE0 / PE1)",
@@ -98,6 +98,11 @@ const i18n = {
     toast_light: "Luz de Escalera",
     toast_answered: "Llamada Atendida",
     toast_ptt: "Micrófono (PTT)",
+    toast_ptt_on: "Micrófono ACTIVO",
+    toast_ptt_off: "Micrófono silenciado",
+    toast_mic_error: "Sin acceso al micrófono",
+    toast_ringer_muted: "Timbre silenciado",
+    toast_ringer_unmuted: "Timbre activado",
     toast_channel_freed: "Canal SCS Liberado",
     toast_cycle_cam: "Alternando Cámara",
     toast_aux2: "Auxiliar 2 (Dir 115)",
@@ -215,7 +220,7 @@ const i18n = {
     btn_snapshot: "📸 Photo",
     btn_fullscreen_title: "Fullscreen",
     led_wifi_title: "Wi-Fi / Gateway Connection Status",
-    led_bell_title: "Doorbell Ring / Incoming Call Indicator",
+    led_bell_title: "Ringer: click to mute / unmute (*#8**#33*0/1##)",
 
     // Hotspots
     tip_dot1: "Dot 1: Cycle Camera (PE0 / PE1)",
@@ -236,6 +241,11 @@ const i18n = {
     toast_light: "Staircase Light",
     toast_answered: "Call Answered",
     toast_ptt: "Microphone (PTT)",
+    toast_ptt_on: "Microphone LIVE",
+    toast_ptt_off: "Microphone muted",
+    toast_mic_error: "Microphone access denied",
+    toast_ringer_muted: "Ringer muted",
+    toast_ringer_unmuted: "Ringer enabled",
     toast_channel_freed: "SCS Bus Freed",
     toast_cycle_cam: "Cycling Camera",
     toast_aux2: "Auxiliary 2 (Addr 115)",
@@ -2003,6 +2013,174 @@ function setupDigitalTwinHotspots() {
       setTimeout(() => hotspotDot4.classList.remove("pressed"), 250);
       showLcdToast("📸", t("toast_snapshot"));
       if (btnCaptureSnapshot) btnCaptureSnapshot.click();
+    });
+  }
+
+  // =========================================================================
+  // CONTROL DE SILENCIO DEL TIMBRE FÍSICO (LED Campana)
+  // =========================================================================
+  const ledBell = document.getElementById("intercomLedBell");
+  if (ledBell) {
+    ledBell.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/ringer/mute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ gateway_id: state.selectedGateway || "" })
+        });
+        const data = await res.json();
+        const isMuted = Boolean(data.muted);
+        ledBell.classList.toggle("muted", isMuted);
+        showLcdToast(isMuted ? "🔕" : "🔔", isMuted ? t("toast_ringer_muted") : t("toast_ringer_unmuted"));
+        logConsole(`[TIMBRE] ${isMuted ? "Silenciado (*#8**#33*0##)" : "Activado (*#8**#33*1##)"} — ${data.success ? "OK" : "Sin confirmación SIP"}`);
+      } catch (err) {
+        logConsole(`[TIMBRE] Error alternando silencio: ${err.message}`);
+      }
+    });
+  }
+
+  // Sincronizar estado inicial de silencio del timbre
+  fetch("/api/ringer/status")
+    .then((r) => r.json())
+    .then((d) => {
+      if (ledBell && typeof d.muted === "boolean") {
+        ledBell.classList.toggle("muted", d.muted);
+      }
+    })
+    .catch(() => {});
+
+  // =========================================================================
+  // AUDIO BIDIRECCIONAL WEBSOCKET (/ws/audio) + PTT MICRÓFONO (8 kHz PCM16)
+  // =========================================================================
+  let audioWs = null;
+  let micStream = null;
+  let micProcessor = null;
+  let micSource = null;
+  let nextPlayTime = 0;
+  let pttActive = false;
+
+  function ensureAudioWs() {
+    if (audioWs && (audioWs.readyState === WebSocket.OPEN || audioWs.readyState === WebSocket.CONNECTING)) {
+      return audioWs;
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/audio`);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (evt) => {
+      if (!(evt.data instanceof ArrayBuffer) || evt.data.byteLength < 2) return;
+      const ctx = getAudioContext();
+      if (!ctx) return;
+      const int16 = new Int16Array(evt.data);
+      const buffer = ctx.createBuffer(1, int16.length, 8000);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < int16.length; i++) {
+        channel[i] = int16[i] / 32768.0;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (nextPlayTime < now || nextPlayTime > now + 0.5) {
+        nextPlayTime = now + 0.02;
+      }
+      src.start(nextPlayTime);
+      nextPlayTime += buffer.duration;
+    };
+    ws.onclose = () => {
+      if (audioWs === ws) audioWs = null;
+    };
+    audioWs = ws;
+    return ws;
+  }
+
+  function downsampleFloat32ToInt16(float32, inputRate, targetRate = 8000) {
+    if (inputRate === targetRate) {
+      const out = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return out;
+    }
+    const ratio = inputRate / targetRate;
+    const newLen = Math.floor(float32.length / ratio);
+    const out = new Int16Array(newLen);
+    for (let i = 0; i < newLen; i++) {
+      const idx = Math.floor(i * ratio);
+      const s = Math.max(-1, Math.min(1, float32[idx]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    return out;
+  }
+
+  async function stopPtt() {
+    pttActive = false;
+    if (btnTalk) btnTalk.classList.remove("talking");
+    const ht = document.getElementById("hotspotTalk");
+    if (ht) ht.classList.remove("talking");
+    if (micProcessor) {
+      try { micProcessor.disconnect(); } catch (_) {}
+      micProcessor = null;
+    }
+    if (micSource) {
+      try { micSource.disconnect(); } catch (_) {}
+      micSource = null;
+    }
+    if (micStream) {
+      micStream.getTracks().forEach((tr) => tr.stop());
+      micStream = null;
+    }
+    if (audioWs && audioWs.readyState === WebSocket.OPEN) {
+      audioWs.send(JSON.stringify({ type: "ptt", active: false }));
+    }
+  }
+
+  async function togglePtt() {
+    if (pttActive) {
+      await stopPtt();
+      showLcdToast("🔇", t("toast_ptt_off"));
+      return;
+    }
+    try {
+      const ws = ensureAudioWs();
+      const ctx = getAudioContext();
+      if (!ctx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error("getUserMedia no disponible (requiere HTTPS o localhost)");
+      }
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micSource = ctx.createMediaStreamSource(micStream);
+      micProcessor = ctx.createScriptProcessor(1024, 1, 1);
+      micProcessor.onaudioprocess = (e) => {
+        if (!pttActive || !audioWs || audioWs.readyState !== WebSocket.OPEN) return;
+        const pcm16 = downsampleFloat32ToInt16(e.inputBuffer.getChannelData(0), ctx.sampleRate, 8000);
+        if (pcm16.length > 0) {
+          audioWs.send(pcm16.buffer);
+        }
+      };
+      micSource.connect(micProcessor);
+      micProcessor.connect(ctx.destination);
+      pttActive = true;
+      if (btnTalk) btnTalk.classList.add("talking");
+      const ht = document.getElementById("hotspotTalk");
+      if (ht) ht.classList.add("talking");
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ptt", active: true }));
+      } else {
+        ws.addEventListener("open", () => {
+          if (pttActive) ws.send(JSON.stringify({ type: "ptt", active: true }));
+        }, { once: true });
+      }
+      showLcdToast("🎙️", t("toast_ptt_on"));
+    } catch (err) {
+      await stopPtt();
+      showLcdToast("⚠️", t("toast_mic_error"));
+      logConsole(`[AUDIO PTT] Error iniciando micrófono: ${err.message}`);
+    }
+  }
+
+  if (btnTalk) {
+    btnTalk.addEventListener("click", () => {
+      togglePtt();
     });
   }
 

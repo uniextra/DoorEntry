@@ -5,6 +5,7 @@ Basado en ingeniería inversa del APK com.legrandgroup.c100x (Classe 100X).
 import io
 import json
 import logging
+import os
 import re
 import urllib.parse
 from typing import Dict, Any, List, Optional

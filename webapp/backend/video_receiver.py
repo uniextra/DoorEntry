@@ -10,12 +10,16 @@ y extrae fotogramas JPEG continuos que se ingestan en CameraManager para el stre
 import os
 import sys
 import time
+import random
+import struct
 import socket
 import logging
 import threading
 import subprocess
 from pathlib import Path
 from typing import Optional, Callable
+
+from srtp_crypto import SrtpSession, build_rtcp_rr, build_rtcp_pli
 
 logger = logging.getLogger("video_receiver")
 
@@ -40,9 +44,11 @@ class VideoReceiver:
 
         self.running = False
         self.sock: Optional[socket.socket] = None
+        self.rtcp_sock: Optional[socket.socket] = None
         self.forward_sock: Optional[socket.socket] = None
         self.recv_thread: Optional[threading.Thread] = None
         self.keepalive_thread: Optional[threading.Thread] = None
+        self.rtcp_thread: Optional[threading.Thread] = None
         self.reader_thread: Optional[threading.Thread] = None
         self.ffmpeg_proc: Optional[subprocess.Popen] = None
         self.sdp_path: Optional[Path] = None
@@ -50,6 +56,12 @@ class VideoReceiver:
         self.remote_ip: Optional[str] = None
         self.remote_port: Optional[int] = None
         self.crypto_key: Optional[str] = None
+        self.local_crypto_key: Optional[str] = None
+        self._rtcp_srtp: Optional[SrtpSession] = None
+        self._sender_ssrc = random.randint(0x10000000, 0xEFFFFFFF)
+        self._remote_video_ssrc = 0
+        self._pli_sent_count = 0
+        self._first_packet_pli_sent = False
 
         self.packets_received = 0
         self.packets_forwarded = 0
@@ -64,9 +76,11 @@ class VideoReceiver:
         self._frame_timestamps: list = []
         self._fps_lock = threading.Lock()
 
-    def start(self, remote_ip: str, remote_port: int, crypto_key: str) -> bool:
+    def start(self, remote_ip: str, remote_port: int, crypto_key: str, local_crypto_key: Optional[str] = None) -> bool:
         """
         Inicia la recepción de vídeo para los parámetros remotos negociados en el 200 OK.
+        - `crypto_key`: clave SRTP entrante (para descifrar el H.264 recibido con FFmpeg).
+        - `local_crypto_key`: clave SRTP saliente (para firmar SRTCP RR/PLI hacia la placa).
         """
         if self.running:
             self.stop()
@@ -74,6 +88,16 @@ class VideoReceiver:
         self.remote_ip = remote_ip
         self.remote_port = remote_port
         self.crypto_key = crypto_key
+        self.local_crypto_key = local_crypto_key or crypto_key
+        self._remote_video_ssrc = 0
+        self._pli_sent_count = 0
+        self._first_packet_pli_sent = False
+        self._rtcp_srtp = None
+        if self.local_crypto_key:
+            try:
+                self._rtcp_srtp = SrtpSession(self.local_crypto_key)
+            except Exception as e:
+                logger.warning(f"No se pudo inicializar sesión SRTCP para PLI/RR: {e}")
         self.packets_received = 0
         self.packets_forwarded = 0
         self.bytes_received = 0
@@ -140,6 +164,13 @@ class VideoReceiver:
             self.sock.settimeout(0.5)
 
             self.forward_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+            self.rtcp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.rtcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.rtcp_sock.bind(("0.0.0.0", self.port + 1))
+            except Exception:
+                self.rtcp_sock.bind(("0.0.0.0", 0))
         except Exception as e:
             logger.error(f"Error abriendo socket UDP {self.port}: {e}")
             self.stop()
@@ -159,8 +190,32 @@ class VideoReceiver:
         self.keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True)
         self.keepalive_thread.start()
 
-        logger.info(f"VideoReceiver activo: recibiendo en {self.port}, perforando NAT hacia {remote_ip}:{remote_port}")
+        # 7. Lanzar hilo SRTCP (RR + PLI cada 1.0s para keyframe rápido y evitar congelaciones)
+        self.rtcp_thread = threading.Thread(target=self._rtcp_feedback_loop, daemon=True, name="video_srtcp_pli")
+        self.rtcp_thread.start()
+
+        logger.info(f"VideoReceiver activo: recibiendo en {self.port}, SRTCP en {self.port + 1}, perforando NAT hacia {remote_ip}:{remote_port}")
         return True
+
+    def request_keyframe(self):
+        """Envía inmediatamente un SRTCP PLI (Picture Loss Indication) para forzar un IDR H.264."""
+        if not self.running or not self.rtcp_sock or not self._rtcp_srtp or not self.remote_ip or not self.remote_port:
+            return
+        try:
+            rr = build_rtcp_rr(self._sender_ssrc)
+            self.rtcp_sock.sendto(self._rtcp_srtp.protect_rtcp(rr), (self.remote_ip, self.remote_port + 1))
+            if self._remote_video_ssrc:
+                pli = build_rtcp_pli(self._sender_ssrc, self._remote_video_ssrc)
+                self.rtcp_sock.sendto(self._rtcp_srtp.protect_rtcp(pli), (self.remote_ip, self.remote_port + 1))
+                self._pli_sent_count += 1
+        except Exception as e:
+            logger.debug(f"Aviso enviando SRTCP PLI/RR: {e}")
+
+    def _rtcp_feedback_loop(self):
+        """Envía SRTCP Receiver Report + PLI cada 1.0s al puerto de control remoto."""
+        while self.running:
+            self.request_keyframe()
+            time.sleep(1.0)
 
     def _keepalive_loop(self):
         """
@@ -285,7 +340,9 @@ class VideoReceiver:
             "buffer_pct": buffer_pct,
             "latest_frame_size": self.latest_frame_size,
             "latest_frame_age_ms": frame_age_ms,
-            "fps_estimate": fps
+            "fps_estimate": fps,
+            "pli_sent_count": self._pli_sent_count,
+            "remote_video_ssrc": f"0x{self._remote_video_ssrc:08x}" if self._remote_video_ssrc else None,
         }
 
     def _udp_forward_loop(self):
@@ -297,6 +354,15 @@ class VideoReceiver:
                     continue
                 self.packets_received += 1
                 self.bytes_received += len(data)
+
+                # Capturar SSRC del flujo de vídeo (bytes 8..12 de cabecera RTP) y pedir IDR inmediato
+                if len(data) >= 12 and (data[0] & 0xC0) == 0x80:
+                    ssrc = struct.unpack("!I", data[8:12])[0]
+                    if ssrc != 0:
+                        self._remote_video_ssrc = ssrc
+                        if not self._first_packet_pli_sent:
+                            self._first_packet_pli_sent = True
+                            self.request_keyframe()
 
                 # Retransmitir al puerto interno de FFmpeg
                 if self.forward_sock and self.running:
@@ -333,6 +399,14 @@ class VideoReceiver:
             except Exception:
                 pass
             self.forward_sock = None
+
+        if self.rtcp_sock:
+            try:
+                self.rtcp_sock.close()
+            except Exception:
+                pass
+            self.rtcp_sock = None
+        self._rtcp_srtp = None
 
         if self.ffmpeg_proc:
             try:

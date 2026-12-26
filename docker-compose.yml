@@ -9,9 +9,19 @@ services:
     ports:
       - "8080:8080"
       - "9078:9078/udp"
+      - "9079:9079/udp"
       - "7076:7076/udp"
+      - "7077:7077/udp"
     volumes:
       - ./webapp/data:/app/data
     environment:
       - TZ=${TZ:-Europe/Madrid}
       - LOCAL_IP=${LOCAL_IP:-}
+      - MQTT_HOST=${MQTT_HOST:-}
+      - MQTT_PORT=${MQTT_PORT:-1883}
+      - MQTT_USERNAME=${MQTT_USERNAME:-}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-}
+      - MQTT_TLS=${MQTT_TLS:-false}
+      - MQTT_PREFIX=${MQTT_PREFIX:-doorentry}
+      - MQTT_DISCOVERY_PREFIX=${MQTT_DISCOVERY_PREFIX:-homeassistant}
+      - MQTT_CAMERA_FPS=${MQTT_CAMERA_FPS:-2.0}
